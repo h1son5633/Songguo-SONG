@@ -38,10 +38,10 @@ jobs:
       - name: Publish unsigned release APK
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.26-ncbl1
-          name: Songguo v1.0.26 + NCBL sync (unsigned release build)
+          tag_name: v1.0.27-ncbl1
+          name: Songguo v1.0.27 + NCBL sync (unsigned release build)
           body: |
-            Release-config build (R8 minify + resource shrinking, same as upstream v1.0.26)
+            Release-config build (R8 minify + resource shrinking, same as upstream v1.0.27)
             with NetEase listening-duration sync (NCBL) added.
             This asset is UNSIGNED; the signed APK is attached separately.
           files: app/build/outputs/apk/release/*.apk
