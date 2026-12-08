@@ -5,6 +5,9 @@ on:
     branches: [feat/ncbl-listen-sync]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -22,9 +25,24 @@ jobs:
           chmod +x gradlew
           ./gradlew :app:assembleDebug --stacktrace
 
-      - name: Upload APK
+      - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
           name: songguo-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+
+      - name: Build release APK (unsigned, minified like upstream)
+        run: ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Publish unsigned release APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.26-ncbl1
+          name: Songguo v1.0.26 + NCBL sync (unsigned release build)
+          body: |
+            Release-config build (R8 minify + resource shrinking, same as upstream v1.0.26)
+            with NetEase listening-duration sync (NCBL) added.
+            This asset is UNSIGNED; the signed APK is attached separately.
+          files: app/build/outputs/apk/release/*.apk
+          fail_on_unmatched_files: true
