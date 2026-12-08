@@ -525,16 +525,19 @@ internal fun surfaceMotionAnchor(anchor: SurfaceAnchor, destination: Rect): Surf
 internal fun surfaceFrame(anchor: SurfaceAnchor, destination: Rect, progress: Float, radius: Float): SurfaceFrame {
     val p = progress.coerceIn(0f, 1f)
     fun blend(a: Float, b: Float) = a + (b - a) * p
-    val bounds = Rect(blend(anchor.bounds.left, destination.left), blend(anchor.bounds.top, destination.top),
-        blend(anchor.bounds.right, destination.right), blend(anchor.bounds.bottom, destination.bottom))
+    val rawLeft = blend(anchor.bounds.left, destination.left)
+    val rawTop = blend(anchor.bounds.top, destination.top)
+    val rawRight = blend(anchor.bounds.right, destination.right)
+    val rawBottom = blend(anchor.bounds.bottom, destination.bottom)
+    val bounds = Rect(rawLeft, rawTop, max(rawLeft, rawRight), max(rawTop, rawBottom))
     val scale = max(bounds.width / destination.width.coerceAtLeast(1f),
         bounds.height / destination.height.coerceAtLeast(1f)).coerceAtLeast(.001f)
     val center = Offset(destination.width / 2f, destination.height / 2f)
     val half = Offset(bounds.width / scale / 2f, bounds.height / scale / 2f)
-    val shortSide = min(bounds.width, bounds.height)
-    val startRadius = if (anchor.embeddedIcon) min(anchor.bounds.width, anchor.bounds.height) * .32f else anchor.radius
-    val maxCorner = if (anchor.embeddedIcon) shortSide * (.34f + .16f * p) else shortSide / 2f
-    val movingRadius = blend(startRadius, radius).coerceIn(0f, maxCorner)
+    val shortSide = min(bounds.width, bounds.height).coerceAtLeast(0f)
+    val startRadius = if (anchor.embeddedIcon) min(anchor.bounds.width.coerceAtLeast(0f), anchor.bounds.height.coerceAtLeast(0f)) * .32f else anchor.radius.coerceAtLeast(0f)
+    val maxCorner = (if (anchor.embeddedIcon) shortSide * (.34f + .16f * p) else shortSide / 2f).coerceAtLeast(0f)
+    val movingRadius = blend(startRadius, radius.coerceAtLeast(0f)).coerceIn(0f, maxCorner)
     return SurfaceFrame(bounds, scale, Rect(center - half, center + half), movingRadius / scale)
 }
 

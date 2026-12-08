@@ -508,10 +508,15 @@ fun ImmersiveScreen(
                         .graphicsLayer {
                             // The shelf is GL-rendered, so use its actual rail footprint rather than
                             // stretching Compose text vertically. Both directions use one outline.
+                            if (size.width <= 0f || size.height <= 0f) {
+                                alpha = 0f
+                                return@graphicsLayer
+                            }
                             val reveal = detailRevealState.value
                             val left = StageHorizontalInset.toPx()
+                            val right = (size.width - left).coerceAtLeast(left)
                             val top = (rail.cardCenter - rail.cardHeight / 2f - sceneHeight.value * .205f).dp.toPx()
-                            val source = SurfaceAnchor(Rect(left, top, size.width - left,
+                            val source = SurfaceAnchor(Rect(left, top, right,
                                 top + rail.cardHeight.dp.toPx()), 24.dp.toPx())
                             val destination = Rect(androidx.compose.ui.geometry.Offset.Zero, size)
                             val frame = surfaceFrame(source, destination, reveal, 30.dp.toPx())
