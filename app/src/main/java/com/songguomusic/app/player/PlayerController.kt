@@ -421,6 +421,11 @@ class PlayerController @Inject constructor(
                 _playbackQualityPreferences.value = it
             }
         }
+        scope.launch {
+            settingsRepository.ncblListenSyncEnabled.collectLatest {
+                ncblListenSync.syncEnabled = it
+            }
+        }
         val modeRestoreVersion = explicitPlayModeVersion
         playModeRestoreJob = scope.launch {
             val restoredMode = decodePlayMode(settingsRepository.playModeName.first())

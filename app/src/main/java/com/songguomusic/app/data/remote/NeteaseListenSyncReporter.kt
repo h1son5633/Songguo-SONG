@@ -50,8 +50,9 @@ internal fun ncblDiagText(time: String, action: String, playedSeconds: Long, res
  *   完成日志，秒数是账本确认的真实累计收听时长（confirmedListenedMs，seek 不虚增）；
  * - 先占位再上报，失败不重试、不影响播放；上报后按 3/12/30/75/135 秒节奏查官方
  *   最近播放对账，命中才把诊断改写为「已确认入账」。
- * - 开关：MusicOne 里两个开关默认均为开；松果没有对应的设置管道，本移植按默认开
- *   执行（登录网易云即同步），诊断行写在独立的 SharedPreferences 里备查，不进日志。
+ * - 开关：设置「聆听与藏馆」里的『同步聆听时长到网易云』，默认开（与 MusicOne
+ *   一致），由 PlayerController 从 SettingsRepository 同步到 [syncEnabled]；关闭时
+ *   零 NCBL 流量，在途会话直接作废。诊断行写在独立的 SharedPreferences 里备查，不进日志。
  */
 class NeteaseListenSyncReporter(
     context: Context,
@@ -61,6 +62,14 @@ class NeteaseListenSyncReporter(
 ) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences(SYNC_PREFS, Context.MODE_PRIVATE)
+
+    /**
+     * 设置开关（默认开）：由 PlayerController 订阅 SettingsRepository 后写入。
+     * 关闭后 [onSnapshot] 直接丢弃快照并作废在途会话，后续 END 快照也不会再结算上报；
+     * 已发出的协程在真正上传前会再查一次本标记。
+     */
+    @Volatile
+    var syncEnabled: Boolean = true
 
     /** 与 MusicOne 的 fallback 一致：进程内稳定的随机设备 id，不落盘、不与账号绑定。 */
     private val deviceId: String by lazy { UUID.randomUUID().toString() }
@@ -96,6 +105,11 @@ class NeteaseListenSyncReporter(
     }
 
     private fun handle(write: ListeningWrite) {
+        if (!syncEnabled) {
+            // 关闭期间不建会话；在途会话一并作废，开关重开后从新会话重新计数。
+            active = null
+            return
+        }
         val snapshot = write.snapshot
         val identity = snapshot.context.trackIdentity as? TrackIdentity.Online ?: return
         if (identity.source != NETEASE_SOURCE) return
@@ -164,6 +178,7 @@ class NeteaseListenSyncReporter(
                 recordDiag(KEY_STATUS_RECENT, "startplay", seconds, "已跳过：未登录")
                 return@launch
             }
+            if (!syncEnabled) return@launch
             try {
                 val received = withContext(Dispatchers.IO) {
                     uploadPlaybackLogNcbl(account.cookie, session.ncblSong(),
@@ -200,6 +215,7 @@ class NeteaseListenSyncReporter(
                 recordDiag(KEY_STATUS_RECORD, "play", seconds, "已跳过：未登录")
                 return@launch
             }
+            if (!syncEnabled) return@launch
             try {
                 val received = withContext(Dispatchers.IO) {
                     uploadPlaybackLogNcbl(account.cookie, session.ncblSong(),
@@ -235,6 +251,7 @@ class NeteaseListenSyncReporter(
     private fun scheduleReconciliation(cookie: String, trackId: Long, startedAtMs: Long, seconds: Long) {
         scope.launch {
             for (delayMs in RECONCILE_DELAYS_MS) {
+                if (!syncEnabled) return@launch
                 delay(delayMs)
                 val records = try {
                     withContext(Dispatchers.IO) { recentPlayedSongs(cookie) }

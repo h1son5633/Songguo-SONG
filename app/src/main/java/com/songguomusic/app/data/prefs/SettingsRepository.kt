@@ -81,6 +81,7 @@ class SettingsRepository internal constructor(
         val KUGOU_PLAYBACK_QUALITY = stringPreferencesKey("kugou_playback_quality")
         val ONLY_LOGGED_IN_SEARCH_SOURCES = booleanPreferencesKey("only_logged_in_search_sources")
         val ARCHIVE_INCLUDE_SHORT_PREVIEWS = booleanPreferencesKey("archive_include_short_previews")
+        val NCBL_LISTEN_SYNC_ENABLED = booleanPreferencesKey("ncbl_listen_sync_enabled")
         val SKIP_LISTENING_DAY_REPLAY_PROMPT = booleanPreferencesKey("skip_listening_day_replay_prompt_v1")
         val LISTENING_CALENDAR_EXCLUDED_SOURCES = stringPreferencesKey("listening_calendar_excluded_sources_v1")
         val PLAYER_MENU_MATERIAL_MODE = stringPreferencesKey("player_menu_material_mode_v1")
@@ -297,6 +298,17 @@ class SettingsRepository internal constructor(
         store.edit { preferences ->
             if (enabled) preferences[Keys.ARCHIVE_INCLUDE_SHORT_PREVIEWS] = true
             else preferences.remove(Keys.ARCHIVE_INCLUDE_SHORT_PREVIEWS)
+        }
+    }
+
+    /** 网易云聆听时长同步（NCBL）开关：默认开启；关闭时上报器不产生任何 NCBL 流量。 */
+    val ncblListenSyncEnabled: Flow<Boolean> = store.data
+        .map { it[Keys.NCBL_LISTEN_SYNC_ENABLED] ?: true }
+
+    suspend fun setNcblListenSyncEnabled(enabled: Boolean) {
+        store.edit { preferences ->
+            if (enabled) preferences.remove(Keys.NCBL_LISTEN_SYNC_ENABLED)
+            else preferences[Keys.NCBL_LISTEN_SYNC_ENABLED] = false
         }
     }
 

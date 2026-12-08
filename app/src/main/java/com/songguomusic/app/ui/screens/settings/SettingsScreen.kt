@@ -209,6 +209,13 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch { settingsRepository.setArchiveIncludeShortPreviews(enabled) }
     }
 
+    val ncblListenSyncEnabled: StateFlow<Boolean> = settingsRepository.ncblListenSyncEnabled
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
+
+    fun setNcblListenSyncEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setNcblListenSyncEnabled(enabled) }
+    }
+
     internal val listeningCalendarSources: Flow<ListeningCalendarSourceSettings?> = combine(
         settingsRepository.listeningCalendarExcludedSources,
         records.observeRecordedPluginSources(),
@@ -500,6 +507,17 @@ internal fun SettingsScreen(
             }
             settingsSection(selectedCategory, "listening-record", 12.dp) {
                 listeningRecordContent()
+            }
+            settingsSection(selectedCategory, "ncbl-listen-sync", 24.dp) {
+                val ncblListenSyncEnabled by viewModel.ncblListenSyncEnabled.collectAsStateWithLifecycle()
+                PlaybackSettingSwitch(
+                    title = "同步聆听时长到网易云",
+                    description = "计入网易云官方听歌时长",
+                    checked = ncblListenSyncEnabled,
+                    tag = "settings_ncbl_listen_sync",
+                    palette = palette,
+                    onChange = viewModel::setNcblListenSyncEnabled,
+                )
             }
             settingsSection(selectedCategory, "archive-short-previews", 24.dp) {
                 val archiveIncludeShortPreviews by viewModel.archiveIncludeShortPreviews.collectAsStateWithLifecycle()
