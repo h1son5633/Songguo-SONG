@@ -45,6 +45,7 @@ import com.songguomusic.app.data.model.withoutResolvedPlaybackQuality
 import com.songguomusic.app.data.listening.ListeningRecordRepository
 import com.songguomusic.app.data.listening.ListeningTrackMetadata
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
+import com.songguomusic.app.data.remote.NeteaseListenSyncReporter
 import com.songguomusic.app.data.remote.PlatformAccountRepository
 import com.songguomusic.app.player.listening.*
 import com.songguomusic.app.player.history.HistoryPlaybackGuard
@@ -248,6 +249,11 @@ class PlayerController @Inject constructor(
     private val listeningManagementMutex = Mutex()
     private val listeningAccountScopes = MusicSource.entries.filter { it != MusicSource.LOCAL }
         .associateWith<MusicSource, ListeningAccountScope> { ListeningAccountScope.Unresolved(it.name) }.toMutableMap()
+    // NCBL 听歌时长同步（移植自 MusicOne）：只读监听快照，非网易云/未登录零流量，
+    // 本地账本路径不变。挂载点是下方存储边界的 commit，见 PlaybackListeningStore。
+    private val ncblListenSync = NeteaseListenSyncReporter(
+        context, { neteaseAccounts.session.first() }, httpClients.api, scope,
+    )
     private val listeningRecorder = PlaybackListeningRecorder(
         listeningProcessId, listeningClock, ListeningIdFactory { UUID.randomUUID().toString() },
         object : PlaybackListeningStore {
@@ -263,6 +269,8 @@ class PlayerController @Inject constructor(
                 check(listeningRecords.commit(write, metadata, mutationEpoch) != ListeningSnapshotDecision.INTEGRITY_CONFLICT) {
                     "Listening snapshot integrity conflict"
                 }
+                // 本地记账成功后才喂 NCBL 同步；上报器内部吞异常，不影响账本。
+                ncblListenSync.onSnapshot(write)
             }
         }, scope,
     )
