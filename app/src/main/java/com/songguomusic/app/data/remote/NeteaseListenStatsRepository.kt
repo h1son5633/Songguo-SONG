@@ -68,6 +68,11 @@ class NeteaseListenStatsRepository @Inject constructor(
     private val refreshMutex = Mutex()
     private var cache: Cache? = null
 
+    // 临时诊断（校准完成后移除）：最近一次两个接口的原始响应正文，
+    // 供主页卡片点击时复制到剪贴板，核对真实字段名/单位。
+    @Volatile private var lastTotalRaw: String? = null
+    @Volatile private var lastWeekRaw: String? = null
+
     /** 与 NCBL 上报器一致：进程内稳定的随机设备 id，不落盘、不与账号绑定。 */
     private val deviceId: String by lazy { UUID.randomUUID().toString() }
 
@@ -130,13 +135,35 @@ class NeteaseListenStatsRepository @Inject constructor(
 
     /** 先 eapi，业务 code 非 200 再 weapi 后备；两边都失败才抛错。 */
     private fun postListenData(path: String, payload: JSONObject, cookie: String): JSONObject {
-        val eapiRoot = runCatching { JSONObject(eapiPost(path, payload, cookie)) }.getOrNull()
-        if (eapiRoot != null && isBusinessSuccess(eapiRoot)) return eapiRoot
-        val weapiRoot = JSONObject(weapiPost(path, payload, cookie))
+        val eapiBody = runCatching { eapiPost(path, payload, cookie) }.getOrNull()
+        val eapiRoot = eapiBody?.let { runCatching { JSONObject(it) }.getOrNull() }
+        if (eapiRoot != null && isBusinessSuccess(eapiRoot)) {
+            rememberRaw(path, eapiBody)
+            return eapiRoot
+        }
+        val weapiBody = weapiPost(path, payload, cookie)
+        val weapiRoot = JSONObject(weapiBody)
         if (!isBusinessSuccess(weapiRoot)) {
             error("听歌足迹接口返回异常（${weapiRoot.optInt("code", -1)}）")
         }
+        rememberRaw(path, weapiBody)
         return weapiRoot
+    }
+
+    private fun rememberRaw(path: String, body: String?) {
+        if (body == null) return
+        when (path) {
+            TOTAL_PATH -> lastTotalRaw = body
+            WEEK_REPORT_PATH -> lastWeekRaw = body
+        }
+    }
+
+    /** 临时诊断（校准完成后移除）：最近一次 total 与 realtime/report 的原始响应拼接，各自截断。 */
+    fun diagnosticRawResponses(): String = buildString {
+        append("=== listen/data/total ===\n")
+        append(lastTotalRaw?.take(RAW_DIAGNOSTIC_LIMIT) ?: "(无)")
+        append("\n=== listen/data/realtime/report?type=week ===\n")
+        append(lastWeekRaw?.take(RAW_DIAGNOSTIC_LIMIT) ?: "(无)")
     }
 
     private fun isBusinessSuccess(root: JSONObject): Boolean =
@@ -243,6 +270,8 @@ class NeteaseListenStatsRepository @Inject constructor(
         const val TOTAL_PATH = "/api/content/activity/listen/data/total"
         const val WEEK_REPORT_PATH = "/api/content/activity/listen/data/realtime/report"
         const val CACHE_TTL_MS = 10 * 60_000L
+        /** 临时诊断（校准完成后移除）：单份原始响应复制到剪贴板时的截断长度。 */
+        const val RAW_DIAGNOSTIC_LIMIT = 4000
         const val EAPI_KEY = "e82ckenh8dichen8"
         const val WEAPI_PRESET_KEY = "0CoJUm6Qyw8W8jud"
         const val WEAPI_IV = "0102030405060708"
@@ -264,12 +293,15 @@ class NeteaseListenStatsRepository @Inject constructor(
 /**
  * 听歌足迹响应解析（集中一处，防御式）。
  *
- * ⚠️ 待真机校准：这两个接口的真实响应没有样本，字段名以网易云活动类接口的
- * 常见命名推测。因此这里不写死字段名，而是按优先级扫描候选键：键名（小写去
- * 分隔符）含 listentime / duration / totaltime / second / minute / hour 等片段的
- * 数值字段视为时长候选，单位按键名推断（minute→×60、hour→×3600、ms→÷1000，
- * 其余默认秒，数值大到不像秒时按毫秒兜底），并用上限过滤明显不是时长的数值
- * （如时间戳）。拿到真机回执后应把候选收敛为确切字段名。
+ * 单位已真机校准（2026-12-10）：total 接口的时长是**秒**；realtime/report
+ * 接口的时长是**分钟**（真机上本周原始值 625 对应官方 10小时25分）。因此
+ * realtime/report 的解析一律以分钟为默认单位（汇总字段与每日明细相同），
+ * 只有键名自带 second/minute/hour/ms 明确单位提示时才按提示换算。
+ *
+ * 字段名仍没有官方样本，继续按优先级扫描候选键：键名（小写去分隔符）含
+ * listentime / duration / totaltime / second / minute / hour 等片段的数值字段
+ * 视为时长候选，并用上限过滤明显不是时长的数值（如时间戳）。拿到真机回执
+ * （卡片点击可复制原始响应）后应把候选收敛为确切字段名。
  */
 internal object NeteaseListenDataParser {
 
@@ -307,20 +339,42 @@ internal object NeteaseListenDataParser {
         return summaryObjects(root).firstNotNullOfOrNull { findDuration(it, DURATION_HINTS, TOTAL_CAP_SECONDS) }
     }
 
-    /** 返回 (本周总时长, 今日时长)；本周优先用汇总字段，没有就把每日明细求和。 */
+    /**
+     * 返回 (本周总时长, 今日时长)；本周优先用汇总字段，没有就把每日明细求和。
+     * realtime/report 的时长单位是分钟（已真机校准），故本函数内所有时长读取
+     * 都传 defaultMinutes = true，键名自带单位提示的仍按提示换算。
+     */
     fun weekSeconds(root: JSONObject, today: LocalDate): Pair<Long?, Long?> {
         val summary = summaryObjects(root).firstNotNullOfOrNull {
-            findDuration(it, WEEK_SUMMARY_HINTS, WEEK_CAP_SECONDS)
+            findDuration(it, WEEK_SUMMARY_HINTS, WEEK_CAP_SECONDS, defaultMinutes = true)
         }
-        val entries = dailyEntries(root)
+        val entries = dailyEntries(root, today)
         val entrySeconds = entries.mapNotNull { entry ->
-            findDuration(entry, DURATION_HINTS, DAY_CAP_SECONDS)
+            findDuration(entry, DURATION_HINTS, DAY_CAP_SECONDS, defaultMinutes = true)
         }
-        val week = summary ?: entrySeconds.takeIf { it.isNotEmpty() }?.sum()
+        // 兜底：明细数组恰好 7 条且完全没有可解析日期时，整组按「周日开头的一周明细」处理，
+        // 本周求和与今日下标都走这组（与官方足迹页的周界一致）。
+        val positional = if (entries.isEmpty()) {
+            weekArrayEntries(root).takeIf { days -> days.all { entryDate(it, today) == null } }
+        } else {
+            null
+        }
+        val positionalSeconds = positional?.mapNotNull {
+            findDuration(it, DURATION_HINTS, DAY_CAP_SECONDS, defaultMinutes = true)
+        }
+        val week = summary ?: (entrySeconds.takeIf { it.isNotEmpty() }?.sum()
+            ?: positionalSeconds?.takeIf { it.isNotEmpty() }?.sum())
             ?.takeIf { it <= WEEK_CAP_SECONDS }
         val todaySeconds = dedicatedTodaySeconds(root)
-            ?: entries.firstOrNull { entryDate(it) == today }
-                ?.let { findDuration(it, DURATION_HINTS, DAY_CAP_SECONDS) }
+            ?: entries.firstOrNull { entryDate(it, today) == today }
+                ?.let { findDuration(it, DURATION_HINTS, DAY_CAP_SECONDS, defaultMinutes = true) }
+            ?: positional?.let { days ->
+                // 周日为第一天：Calendar.DAY_OF_WEEK 取值 1(周日)..7(周六)，减 1 即下标。
+                val index = java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_WEEK) - 1
+                days.getOrNull(index)?.let {
+                    findDuration(it, DURATION_HINTS, DAY_CAP_SECONDS, defaultMinutes = true)
+                }
+            }
         return week to todaySeconds
     }
 
@@ -334,9 +388,10 @@ internal object NeteaseListenDataParser {
                 when (val value = obj.opt(key)) {
                     // 裸数字必须同时带时长类键名，避免把「今日歌曲数」之类的计数误当秒数。
                     is Number -> if (DURATION_HINTS.any { normalizeKey(key).contains(it) }) {
-                        toSeconds(key, value.toDouble(), DAY_CAP_SECONDS)?.let { return it }
+                        toSeconds(key, value.toDouble(), DAY_CAP_SECONDS, defaultMinutes = true)?.let { return it }
                     }
-                    is JSONObject -> findDuration(value, DURATION_HINTS, DAY_CAP_SECONDS)?.let { return it }
+                    is JSONObject -> findDuration(value, DURATION_HINTS, DAY_CAP_SECONDS, defaultMinutes = true)
+                        ?.let { return it }
                 }
             }
         }
@@ -362,7 +417,7 @@ internal object NeteaseListenDataParser {
     }
 
     /** 每日明细：数组元素里带可解析日期的对象才算，避免误收歌曲榜之类的数组。 */
-    private fun dailyEntries(root: JSONObject): List<JSONObject> {
+    private fun dailyEntries(root: JSONObject, today: LocalDate): List<JSONObject> {
         val entries = mutableListOf<JSONObject>()
         fun visit(obj: JSONObject, depth: Int) {
             if (depth > 3) return
@@ -374,7 +429,7 @@ internal object NeteaseListenDataParser {
                         if (ARRAY_KEY_HINTS.any { normalizeKey(key).contains(it) }) {
                             for (index in 0 until value.length()) {
                                 val item = value.optJSONObject(index) ?: continue
-                                if (entryDate(item) != null) entries += item
+                                if (entryDate(item, today) != null) entries += item
                             }
                         }
                     }
@@ -386,38 +441,74 @@ internal object NeteaseListenDataParser {
         return entries
     }
 
-    private fun findDuration(obj: JSONObject, hints: List<String>, capSeconds: Long): Long? {
+    /** 第一条恰好 7 个对象元素的候选数组（按周日开头排列的一周明细），找不到返回空。 */
+    private fun weekArrayEntries(root: JSONObject): List<JSONObject> {
+        var found: List<JSONObject>? = null
+        fun visit(obj: JSONObject, depth: Int) {
+            if (found != null || depth > 3) return
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                when (val value = obj.opt(key)) {
+                    is JSONArray -> {
+                        if (value.length() == 7 &&
+                            ARRAY_KEY_HINTS.any { normalizeKey(key).contains(it) }
+                        ) {
+                            val items = (0 until value.length()).mapNotNull { value.optJSONObject(it) }
+                            if (items.size == 7) {
+                                found = items
+                                return
+                            }
+                        }
+                    }
+                    is JSONObject -> visit(value, depth + 1)
+                }
+                if (found != null) return
+            }
+        }
+        visit(root, 0)
+        return found.orEmpty()
+    }
+
+    private fun findDuration(
+        obj: JSONObject,
+        hints: List<String>,
+        capSeconds: Long,
+        defaultMinutes: Boolean = false,
+    ): Long? {
         for (hint in hints) {
             val keys = obj.keys()
             while (keys.hasNext()) {
                 val key = keys.next()
                 if (!normalizeKey(key).contains(hint)) continue
                 val number = numericValue(obj, key) ?: continue
-                toSeconds(key, number, capSeconds)?.let { return it }
+                toSeconds(key, number, capSeconds, defaultMinutes)?.let { return it }
             }
         }
         return null
     }
 
-    private fun entryDate(entry: JSONObject): LocalDate? {
+    private fun entryDate(entry: JSONObject, today: LocalDate): LocalDate? {
         for (hint in DATE_HINTS) {
             val keys = entry.keys()
             while (keys.hasNext()) {
                 val key = keys.next()
                 if (!normalizeKey(key).contains(hint)) continue
-                parseDateValue(entry.opt(key))?.let { return it }
+                parseDateValue(entry.opt(key), today)?.let { return it }
             }
         }
         return null
     }
 
-    private fun parseDateValue(value: Any?): LocalDate? = when (value) {
+    private fun parseDateValue(value: Any?, today: LocalDate): LocalDate? = when (value) {
         is Number -> {
             val raw = value.toLong()
             when {
                 raw > 100_000_000_000L -> epochDate(raw) // 毫秒时间戳
                 raw > 1_000_000_000L -> epochDate(raw * 1000) // 秒时间戳
                 raw in 20_000_000L..20_991_231L -> parseCompactDate(raw.toString()) // yyyyMMdd
+                // 纯日号：数值恰好等于今天的日期数时视为今天（如明细只给 day=10）。
+                raw in 1L..31L && raw.toInt() == today.dayOfMonth -> today
                 else -> null
             }
         }
@@ -427,11 +518,15 @@ internal object NeteaseListenDataParser {
                 null
             } else {
                 runCatching { LocalDate.parse(text.take(10), DateTimeFormatter.ISO_LOCAL_DATE) }.getOrNull()
+                    ?: monthDayDate(text, today) // MM-dd / M.d / yyyy/MM/dd 的月日部分 / 12月10日
                     ?: text.filter(Char::isDigit).let { digits ->
                         when (digits.length) {
                             8 -> parseCompactDate(digits)
                             10 -> digits.toLongOrNull()?.let { epochDate(it * 1000) }
                             13 -> digits.toLongOrNull()?.let(::epochDate)
+                            // 纯日号字符串（如 "10"）等于今天日期数时视为今天。
+                            in 1..2 -> digits.toIntOrNull()
+                                ?.takeIf { it == today.dayOfMonth }?.let { today }
                             else -> null
                         }
                     }
@@ -439,6 +534,25 @@ internal object NeteaseListenDataParser {
         }
         else -> null
     }
+
+    /**
+     * 只有月日的日期写法（MM-dd、M.d、yyyy/MM/dd、12月10日 等）：年份取今年，
+     * 若落在今天前后一周窗口之外则按跨年周调整到相邻年份。
+     */
+    private fun monthDayDate(text: String, today: LocalDate): LocalDate? {
+        val match = MONTH_DAY_REGEX.find(text) ?: CHINESE_MONTH_DAY_REGEX.find(text) ?: return null
+        val month = match.groupValues[1].toIntOrNull() ?: return null
+        val day = match.groupValues[2].toIntOrNull() ?: return null
+        val candidate = runCatching { LocalDate.of(today.year, month, day) }.getOrNull() ?: return null
+        return when {
+            candidate.isAfter(today.plusDays(3)) -> candidate.minusYears(1)
+            candidate.isBefore(today.minusDays(10)) -> candidate.plusYears(1)
+            else -> candidate
+        }
+    }
+
+    private val MONTH_DAY_REGEX = Regex("""^(\d{1,2})[-/.](\d{1,2})$""")
+    private val CHINESE_MONTH_DAY_REGEX = Regex("""^(\d{1,2})月(\d{1,2})日?$""")
 
     private fun parseCompactDate(digits: String): LocalDate? = runCatching {
         LocalDate.parse(digits, DateTimeFormatter.BASIC_ISO_DATE)
@@ -454,8 +568,13 @@ internal object NeteaseListenDataParser {
         else -> null
     }
 
-    /** 单位归一化为秒；结果超出上限视为误读（多半是时间戳之类），返回 null 继续找。 */
-    private fun toSeconds(key: String, raw: Double, capSeconds: Long): Long? {
+    /**
+     * 单位归一化为秒；结果超出上限视为误读（多半是时间戳之类），返回 null 继续找。
+     * 键名带明确单位提示（ms/minute/hour/second）时永远按提示换算；
+     * 没有提示时按 [defaultMinutes] 决定默认单位：realtime/report 传 true（分钟，
+     * 已真机校准），total 接口传 false（秒，含毫秒量级兜底）。
+     */
+    private fun toSeconds(key: String, raw: Double, capSeconds: Long, defaultMinutes: Boolean = false): Long? {
         if (!raw.isFinite() || raw < 0) return null
         val normalized = normalizeKey(key)
         val seconds = when {
@@ -463,6 +582,7 @@ internal object NeteaseListenDataParser {
             "minute" in normalized -> raw * 60
             "hour" in normalized -> raw * 3600
             "second" in normalized || "sec" in normalized -> raw
+            defaultMinutes -> raw * 60
             raw >= 86_400_000.0 -> raw / 1000 // 无单位提示但量级只可能是毫秒
             else -> raw
         }

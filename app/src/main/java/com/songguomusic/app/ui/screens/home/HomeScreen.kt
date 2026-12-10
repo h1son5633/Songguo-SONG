@@ -1,5 +1,9 @@
 package com.songguomusic.app.ui.screens.home
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import com.songguomusic.app.ui.glass.GlassRenderRole
 import com.songguomusic.app.ui.motion.progressivePageItem
 import com.songguomusic.app.ui.motion.ListeningCardSourceKey
@@ -562,6 +566,7 @@ fun HomeScreen(
                         targetPalette = listeningCardPalette,
                         animatePalette = isPageActive || isBackdropExposed,
                         state = neteaseListenStats,
+                        rawDiagnostics = { viewModel.listenStatsRawDiagnostics() },
                     )
                 }
                 module == HomeModule.IMMERSIVE -> Box(Modifier.progressivePageItem()) {
@@ -877,8 +882,16 @@ private fun HomeNeteaseListenStatsModuleCard(
     targetPalette: ListeningCardPalette,
     animatePalette: Boolean,
     state: NeteaseListenStatsState,
+    rawDiagnostics: () -> String,
 ) {
     val palette = animateListeningCardPalette(targetPalette, animate = animatePalette)
+    val context = LocalContext.current
+    // 临时诊断（校准完成后移除）：点击卡片把最近一次 total / realtime/report 的
+    // 原始响应复制到剪贴板，方便对照真实字段校准解析；不加任何可见提示或弹窗。
+    val copyRawDiagnostics: () -> Unit = {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        clipboard?.setPrimaryClip(ClipData.newPlainText("听歌足迹原始响应", rawDiagnostics()))
+    }
     Box(
         Modifier.progressivePageItem().fillMaxWidth()
             .padding(horizontal = PageCardMetrics.HorizontalPadding)
@@ -887,6 +900,11 @@ private fun HomeNeteaseListenStatsModuleCard(
                 palette.accent,
                 RoundedCornerShape(28.dp),
                 role = GlassRenderRole.CONTENT,
+            )
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = copyRawDiagnostics,
             ),
     ) {
         TintedGlassContent {
@@ -959,11 +977,21 @@ private fun ListenStatsTitle(nickname: String?) {
 @Composable
 private fun ListenStatColumn(label: String, value: String, modifier: Modifier = Modifier) {
     Column(modifier) {
+        // 字号按文本长度分档整体偏小一号，保证「1450小时41分」这类长值在一列内
+        // 完整放下：单行、不换行、不省略号、不裁尾（真机校准，2026-12-10）。
         Text(
             value,
-            style = MaterialTheme.typography.titleLarge,
+            style = MaterialTheme.typography.titleLarge.copy(
+                fontSize = when {
+                    value.length >= 9 -> 16.sp
+                    value.length >= 7 -> 17.sp
+                    else -> 19.sp
+                },
+            ),
             fontWeight = FontWeight.Bold,
             maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Clip,
         )
         Spacer(Modifier.height(2.dp))
         Text(
