@@ -68,11 +68,6 @@ class NeteaseListenStatsRepository @Inject constructor(
     private val refreshMutex = Mutex()
     private var cache: Cache? = null
 
-    // 临时诊断（校准完成后移除）：最近一次两个接口的原始响应正文，
-    // 供主页卡片点击时复制到剪贴板，核对真实字段名/单位。
-    @Volatile private var lastTotalRaw: String? = null
-    @Volatile private var lastWeekRaw: String? = null
-
     /** 与 NCBL 上报器一致：进程内稳定的随机设备 id，不落盘、不与账号绑定。 */
     private val deviceId: String by lazy { UUID.randomUUID().toString() }
 
@@ -138,7 +133,6 @@ class NeteaseListenStatsRepository @Inject constructor(
         val eapiBody = runCatching { eapiPost(path, payload, cookie) }.getOrNull()
         val eapiRoot = eapiBody?.let { runCatching { JSONObject(it) }.getOrNull() }
         if (eapiRoot != null && isBusinessSuccess(eapiRoot)) {
-            rememberRaw(path, eapiBody)
             return eapiRoot
         }
         val weapiBody = weapiPost(path, payload, cookie)
@@ -146,24 +140,7 @@ class NeteaseListenStatsRepository @Inject constructor(
         if (!isBusinessSuccess(weapiRoot)) {
             error("听歌足迹接口返回异常（${weapiRoot.optInt("code", -1)}）")
         }
-        rememberRaw(path, weapiBody)
         return weapiRoot
-    }
-
-    private fun rememberRaw(path: String, body: String?) {
-        if (body == null) return
-        when (path) {
-            TOTAL_PATH -> lastTotalRaw = body
-            WEEK_REPORT_PATH -> lastWeekRaw = body
-        }
-    }
-
-    /** 临时诊断（校准完成后移除）：最近一次 total 与 realtime/report 的原始响应拼接，各自截断。 */
-    fun diagnosticRawResponses(): String = buildString {
-        append("=== listen/data/total ===\n")
-        append(lastTotalRaw?.take(RAW_DIAGNOSTIC_LIMIT) ?: "(无)")
-        append("\n=== listen/data/realtime/report?type=week ===\n")
-        append(lastWeekRaw?.take(RAW_DIAGNOSTIC_LIMIT) ?: "(无)")
     }
 
     private fun isBusinessSuccess(root: JSONObject): Boolean =
@@ -270,8 +247,6 @@ class NeteaseListenStatsRepository @Inject constructor(
         const val TOTAL_PATH = "/api/content/activity/listen/data/total"
         const val WEEK_REPORT_PATH = "/api/content/activity/listen/data/realtime/report"
         const val CACHE_TTL_MS = 10 * 60_000L
-        /** 临时诊断（校准完成后移除）：单份原始响应复制到剪贴板时的截断长度。 */
-        const val RAW_DIAGNOSTIC_LIMIT = 4000
         const val EAPI_KEY = "e82ckenh8dichen8"
         const val WEAPI_PRESET_KEY = "0CoJUm6Qyw8W8jud"
         const val WEAPI_IV = "0102030405060708"
@@ -291,17 +266,14 @@ class NeteaseListenStatsRepository @Inject constructor(
 }
 
 /**
- * 听歌足迹响应解析（集中一处，防御式）。
- *
- * 单位已真机校准（2026-12-10）：total 接口的时长是**秒**；realtime/report
- * 接口的时长是**分钟**（真机上本周原始值 625 对应官方 10小时25分）。因此
- * realtime/report 的解析一律以分钟为默认单位（汇总字段与每日明细相同），
- * 只有键名自带 second/minute/hour/ms 明确单位提示时才按提示换算。
- *
- * 字段名仍没有官方样本，继续按优先级扫描候选键：键名（小写去分隔符）含
- * listentime / duration / totaltime / second / minute / hour 等片段的数值字段
- * 视为时长候选，并用上限过滤明显不是时长的数值（如时间戳）。拿到真机回执
- * （卡片点击可复制原始响应）后应把候选收敛为确切字段名。
+ * 听歌足迹响应解析（集中一处）。字段与单位已经真机原始响应确认（2026-12-10），
+ * 精确路径优先，读不到时才走后面的启发式候选扫描兜底：
+ * - total：`data.totalDuration`，单位**秒**。
+ * - realtime/report：`data.listenTimeDistributionBlock.playDuration` 是本周总时长，
+ *   单位**分钟**；同块的 `durationDetails` 是每日明细，元素 `period` 为
+ *   yyyy-MM-dd 日期、`duration` 单位**分钟**，今日取 period 等于今天的那条。
+ * 启发式兜底仍按 realtime 侧默认分钟处理（键名自带 second/minute/hour/ms
+ * 明确单位提示时按提示换算），并用上限过滤明显不是时长的数值（如时间戳）。
  */
 internal object NeteaseListenDataParser {
 
@@ -331,12 +303,33 @@ internal object NeteaseListenDataParser {
     private val DATE_HINTS = listOf("date", "daytime", "timestamp", "datetime", "time", "day")
     private val ARRAY_KEY_HINTS = listOf("list", "detail", "daily", "days", "records", "items", "data", "week")
 
-    /** 总时长：data 若是裸数字直接按秒读；否则在 root/data 两层里找时长候选。 */
+    /** 总时长：优先已确认字段 data.totalDuration（秒）；兜底再走候选扫描。 */
     fun totalSeconds(root: JSONObject): Long? {
+        (root.optJSONObject("data")?.opt("totalDuration") as? Number)?.let { number ->
+            val seconds = number.toDouble()
+            if (seconds.isFinite() && seconds >= 0) {
+                seconds.roundToLong().takeIf { it in 0..TOTAL_CAP_SECONDS }?.let { return it }
+            }
+        }
         (root.opt("data") as? Number)?.let { number ->
             return toSeconds("data", number.toDouble(), TOTAL_CAP_SECONDS)
         }
         return summaryObjects(root).firstNotNullOfOrNull { findDuration(it, DURATION_HINTS, TOTAL_CAP_SECONDS) }
+    }
+
+    /** 已确认的周数据块：data.listenTimeDistributionBlock，拿不到返回 null。 */
+    private fun weekBlock(root: JSONObject): JSONObject? =
+        root.optJSONObject("data")?.optJSONObject("listenTimeDistributionBlock")
+
+    /** 分钟数转秒（realtime/report 侧已确认单位），超上限视为误读返回 null。 */
+    private fun minutesToSeconds(value: Any?, capSeconds: Long): Long? {
+        val minutes = when (value) {
+            is Number -> value.toDouble()
+            is String -> value.trim().toDoubleOrNull() ?: return null
+            else -> return null
+        }
+        if (!minutes.isFinite() || minutes < 0) return null
+        return (minutes * 60).roundToLong().takeIf { it in 0..capSeconds }
     }
 
     /**
@@ -345,6 +338,26 @@ internal object NeteaseListenDataParser {
      * 都传 defaultMinutes = true，键名自带单位提示的仍按提示换算。
      */
     fun weekSeconds(root: JSONObject, today: LocalDate): Pair<Long?, Long?> {
+        // 精确路径（已真机确认）：playDuration 是本周总时长（分钟）；
+        // durationDetails 是每日明细，period 为 yyyy-MM-dd、duration 为分钟。
+        val block = weekBlock(root)
+        val exactWeek = block?.let { minutesToSeconds(it.opt("playDuration"), WEEK_CAP_SECONDS) }
+        val details = block?.optJSONArray("durationDetails")
+        val detailSeconds = details?.let { array ->
+            (0 until array.length()).mapNotNull { index ->
+                array.optJSONObject(index)?.let { minutesToSeconds(it.opt("duration"), DAY_CAP_SECONDS) }
+            }
+        }
+        val exactToday = details?.let { array ->
+            (0 until array.length()).firstNotNullOfOrNull { index ->
+                val item = array.optJSONObject(index) ?: return@firstNotNullOfOrNull null
+                if (item.optString("period") == today.toString()) {
+                    minutesToSeconds(item.opt("duration"), DAY_CAP_SECONDS)
+                } else {
+                    null
+                }
+            }
+        }
         val summary = summaryObjects(root).firstNotNullOfOrNull {
             findDuration(it, WEEK_SUMMARY_HINTS, WEEK_CAP_SECONDS, defaultMinutes = true)
         }
@@ -362,10 +375,13 @@ internal object NeteaseListenDataParser {
         val positionalSeconds = positional?.mapNotNull {
             findDuration(it, DURATION_HINTS, DAY_CAP_SECONDS, defaultMinutes = true)
         }
-        val week = summary ?: (entrySeconds.takeIf { it.isNotEmpty() }?.sum()
+        val week = exactWeek
+            ?: detailSeconds?.takeIf { it.isNotEmpty() }?.sum()?.takeIf { it <= WEEK_CAP_SECONDS }
+            ?: summary ?: (entrySeconds.takeIf { it.isNotEmpty() }?.sum()
             ?: positionalSeconds?.takeIf { it.isNotEmpty() }?.sum())
             ?.takeIf { it <= WEEK_CAP_SECONDS }
-        val todaySeconds = dedicatedTodaySeconds(root)
+        val todaySeconds = exactToday
+            ?: dedicatedTodaySeconds(root)
             ?: entries.firstOrNull { entryDate(it, today) == today }
                 ?.let { findDuration(it, DURATION_HINTS, DAY_CAP_SECONDS, defaultMinutes = true) }
             ?: positional?.let { days ->

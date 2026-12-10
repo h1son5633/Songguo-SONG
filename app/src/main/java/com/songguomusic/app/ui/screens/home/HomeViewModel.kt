@@ -210,9 +210,6 @@ class HomeViewModel @Inject constructor(
     /** 官方听歌足迹卡片：仓库负责拉取与缓存，这里只转发状态并按可见性触发刷新。 */
     val neteaseListenStats: StateFlow<NeteaseListenStatsState> = neteaseListenStatsRepository.state
 
-    /** 临时诊断（校准完成后移除）：听歌足迹卡片点击时复制最近一次原始响应用。 */
-    fun listenStatsRawDiagnostics(): String = neteaseListenStatsRepository.diagnosticRawResponses()
-
     /** 上次播放会话（继续播放模块） */
     val lastSession: StateFlow<PlaybackSessionRepository.Session?> =
         playbackSessionRepository.session
