@@ -375,6 +375,7 @@ enum class HomeModule(
     IMMERSIVE("immersive"),
     RECENT_PLAYBACK("recent_playback"),
     LISTENING_CURVE("listening_curve"),
+    NETEASE_LISTEN_STATS("netease_listen_stats"),
 }
 
 private val legacyHomeModuleOrder = HomeModule.entries.filterNot { it == HomeModule.LISTENING_CURVE }
@@ -389,10 +390,12 @@ val DEFAULT_HOME_MODULE_ORDER: List<HomeModule> = listOf(
     HomeModule.IMMERSIVE,
     HomeModule.RECENT_PLAYBACK,
     HomeModule.LISTENING_CURVE,
+    HomeModule.NETEASE_LISTEN_STATS,
 )
 
 private val defaultHiddenHomeModules: Set<String> = setOf(
     HomeModule.LISTENING_CURVE.id,
+    HomeModule.NETEASE_LISTEN_STATS.id,
 )
 
 private val homeModulesById = DEFAULT_HOME_MODULE_ORDER.associateBy(HomeModule::id)
@@ -417,14 +420,18 @@ internal fun restoredHomeModuleLayout(
     val order = (savedOrder.orEmpty() + defaults.map(HomeModule::id)).filter(String::isNotBlank).distinct()
     // Keep unknown IDs so a temporary downgrade preserves unavailable module settings.
     val hiddenIds = hidden.filterTo(linkedSetOf(), String::isNotBlank)
+    // 听歌足迹是后加入的卡片：旧存档里还没有这个 id 时默认收进托盘（与新装一致）；
+    // 存档里已有（用户自己添加或收起过）则完全尊重存档，不再改动。
+    val statsId = HomeModule.NETEASE_LISTEN_STATS.id
+    val effectiveHidden = if (savedOrder?.contains(statsId) == true) hiddenIds else hiddenIds + statsId
     val curveId = HomeModule.LISTENING_CURVE.id
-    if (savedOrder?.contains(curveId) == true) return HomeModuleLayout(order, hiddenIds)
+    if (savedOrder?.contains(curveId) == true) return HomeModuleLayout(order, effectiveHidden)
 
     val wallId = HomeModule.WEEKLY_LISTENING.id
     val orderWithCurve = (order - curveId).toMutableList().apply {
         add(indexOf(wallId) + 1, curveId)
     }
-    return HomeModuleLayout(orderWithCurve, if (wallId in hiddenIds) hiddenIds + curveId else hiddenIds)
+    return HomeModuleLayout(orderWithCurve, if (wallId in effectiveHidden) effectiveHidden + curveId else effectiveHidden)
 }
 
 internal data class HomeModuleLayout(

@@ -150,6 +150,7 @@ internal fun HomeModule.title(): String = when (this) {
     HomeModule.PLUGIN_RECOMMENDATIONS -> "插件推荐"
     HomeModule.WEEKLY_LISTENING -> "聆听墙"
     HomeModule.LISTENING_CURVE -> "聆听曲线"
+    HomeModule.NETEASE_LISTEN_STATS -> "听歌足迹"
     HomeModule.IMMERSIVE -> "沉浸 · Enjoy"
     HomeModule.RECENT_PLAYBACK -> "最近播放"
 }
@@ -158,7 +159,7 @@ internal fun HomeModule.title(): String = when (this) {
 internal fun HomeTrayDropSlot(module: HomeModule) {
     val colors = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(if (module == HomeModule.WEEKLY_LISTENING ||
-        module == HomeModule.LISTENING_CURVE) 28.dp else 22.dp)
+        module == HomeModule.LISTENING_CURVE || module == HomeModule.NETEASE_LISTEN_STATS) 28.dp else 22.dp)
     Box(
         // Leave the rim visible even when the held card sits directly over its slot.
         Modifier.fillMaxSize().padding(horizontal = (PageCardMetrics.HorizontalPadding - 4.dp).coerceAtLeast(0.dp))

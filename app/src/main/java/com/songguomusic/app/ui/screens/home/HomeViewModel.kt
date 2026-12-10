@@ -18,6 +18,8 @@ import com.songguomusic.app.data.prefs.recentQueueSourceKey
 import com.songguomusic.app.data.prefs.RecommendationLayoutRepository
 import com.songguomusic.app.data.prefs.RecommendationProvider
 import com.songguomusic.app.data.remote.NeteaseAccountRepository
+import com.songguomusic.app.data.remote.NeteaseListenStatsRepository
+import com.songguomusic.app.data.remote.NeteaseListenStatsState
 import com.songguomusic.app.data.remote.PlatformAccountRepository
 import com.songguomusic.app.data.remote.RemoteMusicRepository
 import com.songguomusic.app.data.remote.DailyRecommendationRefresh
@@ -141,6 +143,7 @@ class HomeViewModel @Inject constructor(
     private val platformAccountRepository: PlatformAccountRepository,
     private val remoteMusicRepository: RemoteMusicRepository,
     private val recommendationLayoutRepository: RecommendationLayoutRepository,
+    private val neteaseListenStatsRepository: NeteaseListenStatsRepository,
     private val pluginAppRepository: PluginAppRepository,
     mineLayoutRepository: MineLayoutRepository,
 ) : ViewModel() {
@@ -203,6 +206,9 @@ class HomeViewModel @Inject constructor(
             SharingStarted.Eagerly,
             null,
         )
+
+    /** 官方听歌足迹卡片：仓库负责拉取与缓存，这里只转发状态并按可见性触发刷新。 */
+    val neteaseListenStats: StateFlow<NeteaseListenStatsState> = neteaseListenStatsRepository.state
 
     /** 上次播放会话（继续播放模块） */
     val lastSession: StateFlow<PlaybackSessionRepository.Session?> =
@@ -427,6 +433,19 @@ class HomeViewModel @Inject constructor(
                 }
             }.distinctUntilChanged().collect { needsLookup ->
                 if (needsLookup) loadLocalHistorySongs()
+            }
+        }
+        viewModelScope.launch {
+            // 听歌足迹卡片：只有卡片在主页可见时才请求；未登录时也要通知仓库收起状态。
+            // 回到主页（neteaseHomeResume）时顺带再触发一次，仓库内部有 TTL，不会频繁打接口。
+            combine(
+                neteaseAccountRepository.session,
+                homeModuleOrder,
+                neteaseHomeResume,
+            ) { session, order, _ ->
+                (session != null) to (order?.contains(HomeModule.NETEASE_LISTEN_STATS) == true)
+            }.collect { (loggedIn, cardVisible) ->
+                if (!loggedIn || cardVisible) neteaseListenStatsRepository.refreshIfStale()
             }
         }
         viewModelScope.launch {

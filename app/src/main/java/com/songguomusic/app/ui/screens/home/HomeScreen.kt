@@ -112,6 +112,7 @@ import com.songguomusic.app.data.model.MusicSource
 import com.songguomusic.app.data.plugins.PluginAppSource
 import com.songguomusic.app.data.plugins.PluginHomeCard
 import com.songguomusic.app.data.remote.PlatformPlaylist
+import com.songguomusic.app.data.remote.NeteaseListenStatsState
 import com.songguomusic.app.R
 import com.songguomusic.app.ui.components.ArtworkImage
 import com.songguomusic.app.ui.components.PageCardMetrics
@@ -196,6 +197,7 @@ fun HomeScreen(
     val kugouDailyCount by viewModel.kugouDailyCount.collectAsStateWithLifecycle()
     val kugouDailySongs by viewModel.kugouDailySongs.collectAsStateWithLifecycle()
     val homeModuleOrder by viewModel.homeModuleOrder.collectAsStateWithLifecycle()
+    val neteaseListenStats by viewModel.neteaseListenStats.collectAsStateWithLifecycle()
     val selectedSourceKey = browsingSource?.key
     val pluginSelection by viewModel.pluginSelection.collectAsStateWithLifecycle()
     val pluginHomeState by viewModel.pluginHomeState.collectAsStateWithLifecycle()
@@ -555,6 +557,13 @@ fun HomeScreen(
                         onBrowseMonth = { curveMonth.value = it },
                     )
                 }
+                module == HomeModule.NETEASE_LISTEN_STATS -> {
+                    HomeNeteaseListenStatsModuleCard(
+                        targetPalette = listeningCardPalette,
+                        animatePalette = isPageActive || isBackdropExposed,
+                        state = neteaseListenStats,
+                    )
+                }
                 module == HomeModule.IMMERSIVE -> Box(Modifier.progressivePageItem()) {
                     AnimatedImmersiveEntryCard(
                         colorState = animatedPlaybackColorState,
@@ -795,7 +804,7 @@ private data class HomeSourcePresentation(
 private fun HomeSourcePresentation.availableModules(): List<HomeModule> = HomeModule.entries.filter { module ->
     module.recommendationProvider?.let(recommendations::containsKey) ?: when (module) {
         HomeModule.PLUGIN_RECOMMENDATIONS -> plugin != null
-        HomeModule.WEEKLY_LISTENING, HomeModule.LISTENING_CURVE -> true
+        HomeModule.WEEKLY_LISTENING, HomeModule.LISTENING_CURVE, HomeModule.NETEASE_LISTEN_STATS -> true
         HomeModule.RECENT_PLAYBACK -> recents.isNotEmpty()
         HomeModule.IMMERSIVE -> true
         else -> false
@@ -847,6 +856,121 @@ private fun HomeListeningCurveModuleCard(
                 onBrowseMonth = onBrowseMonth,
             )
         }
+    }
+}
+
+/** 仿网易云官方 App 的时长写法：1450小时41分 / 10小时25分 / 不足一小时只写 X分，0 写 0分。 */
+internal fun formatListenStatsDuration(totalSeconds: Long?): String {
+    if (totalSeconds == null) return "—"
+    val totalMinutes = totalSeconds / 60
+    val hours = totalMinutes / 60
+    val minutes = totalMinutes % 60
+    return when {
+        hours > 0 -> "${hours}小时${minutes}分"
+        totalMinutes > 0 -> "${totalMinutes}分"
+        else -> "0分"
+    }
+}
+
+@Composable
+private fun HomeNeteaseListenStatsModuleCard(
+    targetPalette: ListeningCardPalette,
+    animatePalette: Boolean,
+    state: NeteaseListenStatsState,
+) {
+    val palette = animateListeningCardPalette(targetPalette, animate = animatePalette)
+    Box(
+        Modifier.progressivePageItem().fillMaxWidth()
+            .padding(horizontal = PageCardMetrics.HorizontalPadding)
+            .tintedGlassCard(
+                tintedGlassSurfaceColors(palette.backgroundColors),
+                palette.accent,
+                RoundedCornerShape(28.dp),
+                role = GlassRenderRole.CONTENT,
+            ),
+    ) {
+        TintedGlassContent {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp)) {
+                when (state) {
+                    is NeteaseListenStatsState.Loaded -> {
+                        ListenStatsTitle(state.nickname.takeIf(String::isNotBlank))
+                        Spacer(Modifier.height(14.dp))
+                        Row(Modifier.fillMaxWidth()) {
+                            ListenStatColumn("总时长", formatListenStatsDuration(state.stats.totalSeconds), Modifier.weight(1f))
+                            ListenStatColumn("本周", formatListenStatsDuration(state.stats.weekSeconds), Modifier.weight(1f))
+                            ListenStatColumn("今日", formatListenStatsDuration(state.stats.todaySeconds), Modifier.weight(1f))
+                        }
+                    }
+                    NeteaseListenStatsState.LoggedOut -> {
+                        ListenStatsTitle(null)
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "登录网易云后查看听歌足迹",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    NeteaseListenStatsState.Loading -> {
+                        ListenStatsTitle(null)
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "正在同步听歌足迹…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    NeteaseListenStatsState.Failed -> {
+                        ListenStatsTitle(null)
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "暂时拿不到数据，稍后再试",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ListenStatsTitle(nickname: String?) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            "网易云听歌足迹",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+        if (nickname != null) {
+            Spacer(Modifier.width(8.dp))
+            Text(
+                nickname,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ListenStatColumn(label: String, value: String, modifier: Modifier = Modifier) {
+    Column(modifier) {
+        Text(
+            value,
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 
