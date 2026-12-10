@@ -125,24 +125,36 @@ class QqCatalogProvider @Inject constructor(private val http: CatalogHttp) : Cat
         if (existingArtists.isNotEmpty() && existingAlbum != null) {
             return SongCatalogReferences(existingArtists, existingAlbum)
         }
-        val mid = sequenceOf(song.platformData["songmid"], song.remoteId).firstNotNullOfOrNull(::qqMid)
-        val numericId = sequenceOf(song.platformData["songid"], song.remoteId)
-            .mapNotNull { it?.toLongOrNull()?.takeIf { number -> number > 0 } }.firstOrNull()
-        if (mid == null && numericId == null) {
+        if (song.qqTrackMid == null && song.qqTrackNumber == null) {
             if (existingArtists.isNotEmpty() || existingAlbum != null) return SongCatalogReferences(existingArtists, existingAlbum)
             throw CatalogLoadException("这首 QQ 音乐歌曲缺少平台标识，暂时无法查看歌手或专辑")
         }
+        val parsed = trackDetail(song)
+        return SongCatalogReferences(parsed.catalogArtists.ifEmpty { existingArtists }, parsed.catalogAlbum ?: existingAlbum)
+    }
+
+    internal suspend fun playbackMetadata(song: Song): Song {
+        if (song.qqTrackMid != null && song.qqFileMid != null && song.durationMs > 0) return song
+        val detail = trackDetail(song)
+        // Keep the queue and favorites keys, including numeric IDs from older playlists.
+        return song.copy(
+            platformData = song.platformData + detail.platformData,
+            durationMs = detail.durationMs.takeIf { it > 0 } ?: song.durationMs,
+        )
+    }
+
+    private suspend fun trackDetail(song: Song): Song {
+        val mid = song.qqTrackMid
+        val number = song.qqTrackNumber
+        if (song.source != source || (mid == null && number == null)) throw qqInvalidCatalog()
         val data = request("music.pf_song_detail_svr", "get_song_detail_yqq", buildJsonObject {
-            if (mid != null) put("song_mid", mid) else put("song_id", numericId!!)
-            put("song_type", 0)
+            if (mid != null) put("song_mid", mid) else put("song_id", requireNotNull(number))
+            put("song_type", song.platformData["songtype"]?.toIntOrNull() ?: 0)
         })
         val parsed = data.qqObj("track_info")?.let(::parseQqCatalogSong) ?: throw qqInvalidCatalog()
-        if (mid != null && parsed.remoteId != mid) throw qqInvalidCatalog()
-        if (mid == null && parsed.platformData["songid"]?.toLongOrNull() != numericId) throw qqInvalidCatalog()
-        return SongCatalogReferences(
-            parsed.catalogArtists.ifEmpty { existingArtists },
-            parsed.catalogAlbum ?: existingAlbum,
-        )
+        if (mid != null && parsed.qqTrackMid != mid) throw qqInvalidCatalog()
+        if (number != null && (mid == null || parsed.qqTrackNumber != null) && parsed.qqTrackNumber != number) throw qqInvalidCatalog()
+        return parsed
     }
 
     private suspend fun artistData(artist: CatalogArtist, offset: Int, limit: Int): JsonObject =
@@ -194,11 +206,23 @@ class QqCatalogProvider @Inject constructor(private val http: CatalogHttp) : Cat
     }
 }
 
-/** Also used by QQ search/account playlist parsers, so newly saved songs keep every identity. */
+internal val Song.qqTrackMid: String?
+    get() = sequenceOf(platformData["songmid"], remoteId).firstNotNullOfOrNull(::qqMid)
+
+private val Song.qqTrackNumber: Long?
+    get() = sequenceOf(platformData["songid"], remoteId, platformData["songmid"])
+        .firstNotNullOfOrNull { it?.toLongOrNull()?.takeIf { number -> number > 0 } }
+
+// Older cached rows filled a missing file MID with the song MID. Only QQ can confirm that pair.
+private const val QQ_EXPLICIT_FILE_MID = "qq_explicit_file_mid"
+internal val Song.qqFileMid: String?
+    get() = qqMid(platformData["media_mid"])?.takeIf { it != qqTrackMid || platformData[QQ_EXPLICIT_FILE_MID] == "1" }
+
+/** Song metadata shared by QQ playlists, search, album and artist tracks. */
 internal fun parseQqCatalogSong(raw: JsonObject): Song? {
-    val item = raw.qqObj("songInfo") ?: raw.qqObj("track_info") ?: raw.qqObj("Track") ?: raw
-    val mid = qqMid(item.qqFirstText("songmid", "mid"))
-    val numericId = item.qqPositiveId("songid", "id")
+    val item = raw.qqObj("songInfo") ?: raw.qqObj("track_info") ?: raw.qqObj("Track") ?: raw.qqObj("musicData") ?: raw
+    val mid = qqMid(item.qqText("songmid")) ?: qqMid(item.qqText("mid"))
+    val numericId = item.qqPositiveId("songid", "id", "songmid", "mid")
     val remoteId = mid ?: numericId ?: return null
     val title = qqCatalogText(item.qqFirstText("name", "songname", "title").orEmpty())
     if (title.isBlank()) return null
@@ -221,20 +245,32 @@ internal fun parseQqCatalogSong(raw: JsonObject): Song? {
             artists = artists,
         )
     }
-    val mediaMid = qqMid(item.qqObj("file")?.qqFirstText("media_mid", "mediaMid")
-        ?: item.qqFirstText("media_mid", "mediaMid")) ?: mid
+    val file = item.qqObj("file")
+    val mediaMid = sequenceOf(
+        file?.qqText("media_mid"), file?.qqText("mediaMid"),
+        item.qqText("strMediaMid"), item.qqText("media_mid"), item.qqText("mediaMid"),
+    ).firstNotNullOfOrNull(::qqMid)
+    // The legacy directory wrapper's type describes its row format. The track's own type
+    // is available beside file on the newer track schema.
+    val songType = item.qqCount("songtype") ?: item.qqCount("song_type")
+        ?: if (file != null) item.qqCount("type") else null
+    val seconds = item.qqPositiveId("interval", "playtime")?.toLongOrNull() ?: 0L
     val payPlay = item.qqObj("pay")?.qqFirstText("pay_play", "payplay") ?: item.qqFirstText("pay_play", "payplay")
     return Song(
         id = numericId?.toLongOrNull() ?: qqStableId("QQ:$remoteId"),
         title = title, artist = artistName, album = albumName,
         albumId = albumNumericId?.toLongOrNull() ?: qqStableId("QQ_ALBUM:${albumMid.orEmpty()}"),
-        durationMs = (item.qqFirstText("interval", "playtime")?.toLongOrNull() ?: 0L).coerceAtLeast(0L) * 1_000L,
+        durationMs = seconds.coerceAtMost(Long.MAX_VALUE / 1_000L) * 1_000L,
         path = null, dateAddedSec = 0L, track = item.qqCount("index_album") ?: 0,
         source = MusicSource.QQ, remoteId = remoteId, remoteArtworkUrl = album?.artworkUrl,
         platformData = buildMap {
             mid?.let { put("songmid", it) }
             numericId?.let { put("songid", it) }
-            mediaMid?.let { put("media_mid", it) }
+            mediaMid?.let {
+                put("media_mid", it)
+                if (it == mid) put(QQ_EXPLICIT_FILE_MID, "1")
+            }
+            songType?.let { put("songtype", it.toString()) }
             albumMid?.let { put("album_mid", it) }
             albumNumericId?.let { put("album_id", it) }
             payPlay?.toLongOrNull()?.let { put("pay_play", it.toString()) }

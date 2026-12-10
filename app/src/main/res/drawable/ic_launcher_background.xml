@@ -4,7 +4,7 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Mint bleed matches the supplied artwork outside the normal adaptive viewport. -->
+    <!-- Opaque backing sampled from the top and lower edge of the glass artwork. -->
     <path android:pathData="M0,0h108v108h-108z">
         <aapt:attr name="android:fillColor">
             <gradient
@@ -13,8 +13,8 @@
                 android:startY="0"
                 android:endX="54"
                 android:endY="108"
-                android:startColor="#DFF9DF"
-                android:endColor="#BEF4D4" />
+                android:startColor="#FCFAF6"
+                android:endColor="#F9F5EE" />
         </aapt:attr>
     </path>
 </vector>

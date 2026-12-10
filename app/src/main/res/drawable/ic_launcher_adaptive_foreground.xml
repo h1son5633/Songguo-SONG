@@ -1,15 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Adaptive layers are 108 units around a 72-unit viewport. A proportional
-     15% inset leaves 75.6 units of the supplied, borderless square artwork:
-     its edges sit beyond the mask, while the mascot stays inside the safe zone.
-     Do not use a fixed dp tile: launcher and system-card icon sizes differ. -->
-<inset xmlns:android="http://schemas.android.com/apk/res/android"
-    android:insetLeft="15%"
-    android:insetTop="15%"
-    android:insetRight="15%"
-    android:insetBottom="15%">
-    <bitmap
-        android:src="@drawable/song_launcher_pearl_art"
-        android:gravity="fill"
-        android:filter="true" />
-</inset>
+<!-- The square artwork occupies the central 68% of the adaptive layer.
+     Its edges extend through the outer 16% on each side for launcher motion. -->
+<bitmap xmlns:android="http://schemas.android.com/apk/res/android"
+    android:src="@drawable/song_launcher_glass_pinecone"
+    android:gravity="fill"
+    android:filter="true" />

@@ -574,7 +574,7 @@ class PlatformQrLoginRepository @Inject constructor(
                     state.cookies["kg_mid"] = state.cookies["KUGOU_API_MID"].orEmpty()
                     runCatching { registerKugouDevice(state.cookies, state.edition) }
                     state.cookies["kg_dfid"] = state.cookies["dfid"].orEmpty()
-                    val session = accounts.saveKugouQrCookies(state.edition, joinCookies(state.cookies))
+                    val session = accounts.saveKugouQrCookies(state.edition, kugouQrSessionCookie(state.cookies))
                     pending.remove(ticket.id)
                     PlatformQrLoginResult.Success(session)
                 }
@@ -737,7 +737,7 @@ class PlatformQrLoginRepository @Inject constructor(
         header("User-Agent", KUGOU_UA).header("dfid", params["dfid"].orDash())
             .header("clienttime", params["clienttime"].orEmpty()).header("mid", params["mid"].orDash())
             .header("kg-rc", "1").header("kg-thash", "5d816a0").header("kg-rec", "1")
-            .header("kg-rf", "B9EDA08A64250DEFFBCADDEE00F8F25F").header("Cookie", joinCookies(cookies))
+            .header("kg-rf", "B9EDA08A64250DEFFBCADDEE00F8F25F").header("Cookie", kugouRequestCookie(cookies))
 
     private fun kugouWebSignature(params: Map<String, String>) =
         md5(KUGOU_WEB_SIGN + params.entries.sortedBy { it.key }.joinToString("") { "${it.key}=${it.value}" } + KUGOU_WEB_SIGN)

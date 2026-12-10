@@ -1,6 +1,9 @@
 package com.songguomusic.app.data.remote
 
+import com.songguomusic.app.data.remote.catalog.QqCatalogProvider
 import com.songguomusic.app.data.remote.catalog.parseQqCatalogSong
+import com.songguomusic.app.data.remote.catalog.qqFileMid
+import com.songguomusic.app.data.remote.catalog.qqTrackMid
 import com.songguomusic.app.data.remote.catalog.parseKugouCatalogReferences
 
 import com.songguomusic.app.data.model.MusicSource
@@ -45,11 +48,6 @@ internal data class QqPlaybackCandidate(
 ) {
     fun filename(mediaMid: String): String = "$prefix$mediaMid.$extension"
 }
-
-internal fun preferredQqPlaybackMid(mediaMid: String?, songMid: String?): String? =
-    sequenceOf(mediaMid, songMid)
-        .mapNotNull { it?.trim()?.takeIf { value -> value.isNotBlank() && value != "0" } }
-        .firstOrNull()
 
 internal fun qqPlaybackCandidates(requested: PlaybackQuality): List<QqPlaybackCandidate> {
     val allowed = playbackQualityFallbackChain(MusicSource.QQ, requested).toSet()
@@ -166,6 +164,7 @@ class ExperimentalMusicProviders @Inject constructor(
     private val client: OkHttpClient,
     private val json: Json,
     private val accounts: PlatformAccountRepository,
+    private val qqCatalog: QqCatalogProvider,
 ) {
     suspend fun search(source: MusicSource, query: String, limit: Int, offset: Int = 0): List<Song> =
         when (source) {
@@ -216,53 +215,8 @@ class ExperimentalMusicProviders @Inject constructor(
         val root = postJson(QQ_API, payload, cookie)
         val songs = root.obj("req")?.obj("data")?.obj("body")?.obj("song")?.array("list")
             ?: JsonArray(emptyList())
-        val mapped = songs.mapNotNull { element ->
-            val item = element as? JsonObject ?: return@mapNotNull null
-            val catalog = parseQqCatalogSong(item)
-            val pay = item.obj("pay")
-            val payPlay = pay?.long("pay_play") ?: pay?.long("payplay") ?: 0L
-            val songMid = item.string("mid") ?: return@mapNotNull null
-            val mediaMid = preferredQqPlaybackMid(
-                item.obj("file")?.string("media_mid") ?: item.string("media_mid"),
-                songMid,
-            ) ?: return@mapNotNull null
-            val numericId = item.long("id") ?: stableLong("QQ:$songMid")
-            val album = item.obj("album")
-            val albumMid = album?.string("mid").orEmpty()
-            val artists = item.array("singer")
-                ?.mapNotNull { (it as? JsonObject)?.string("name") }
-                .orEmpty()
-                .joinToString("/")
-            Song(
-                id = numericId,
-                title = item.string("name").orEmpty(),
-                artist = artists,
-                album = album?.string("name").orEmpty(),
-                albumId = album?.long("id") ?: stableLong("QQ_ALBUM:$albumMid"),
-                durationMs = (item.long("interval") ?: 0L) * 1_000L,
-                path = null,
-                dateAddedSec = 0,
-                track = 0,
-                source = MusicSource.QQ,
-                remoteId = songMid,
-                catalogArtists = catalog?.catalogArtists.orEmpty(),
-                catalogAlbum = catalog?.catalogAlbum,
-                remoteArtworkUrl = albumMid.takeIf { it.isNotBlank() }
-                    ?.let { "https://y.gtimg.cn/music/photo_new/T002R500x500M000$it.jpg" },
-                platformData = buildMap {
-                    put("pay_play", payPlay.toString())
-                    put("songmid", songMid)
-                    put("media_mid", mediaMid)
-                    item.long("id")?.let { put("songid", it.toString()) }
-                    albumMid.takeIf(String::isNotBlank)?.let { put("album_mid", it) }
-                    album?.long("id")?.takeIf { it > 0 }?.let { put("album_id", it.toString()) }
-                },
-            )
-        }
-        // Search must preserve the official result order. Playback entitlement is
-        // resolved only when the user plays the song; filtering paid results here
-        // made the list diverge from QQ Music and hid the rows that need a VIP badge.
-        mapped
+        // Preserve the provider's order; playback authorization is checked when a track is selected.
+        songs.mapNotNull { (it as? JsonObject)?.let(::parseQqCatalogSong) }
     }
 
     private suspend fun resolveQq(
@@ -270,11 +224,22 @@ class ExperimentalMusicProviders @Inject constructor(
         requestedQuality: PlaybackQuality,
     ): RemoteMusicRepository.PlaybackResolution =
         withContext(Dispatchers.IO) {
-            val mediaMid = preferredQqPlaybackMid(song.platformData["media_mid"], song.remoteId)
+            val track = try {
+                qqCatalog.playbackMetadata(song)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // A metadata outage must not prevent an already identified file from playing.
+                if (song.qqFileMid == null || song.qqTrackMid == null) {
+                    return@withContext RemoteMusicRepository.PlaybackResolution(null, "QQ 音乐歌曲资料暂时无法读取，请重试")
+                }
+                song
+            }
+            val songMid = track.qqTrackMid
                 ?: return@withContext RemoteMusicRepository.PlaybackResolution(null, "QQ 音乐缺少歌曲标识")
-            val songMid = sequenceOf(song.platformData["songmid"], song.remoteId, mediaMid)
-                .mapNotNull { it?.trim()?.takeIf(String::isNotBlank) }
-                .first()
+            val mediaMid = track.qqFileMid
+                ?: return@withContext RemoteMusicRepository.PlaybackResolution(null, "QQ 音乐未提供这首歌的音频文件信息")
+            val songType = track.platformData["songtype"]?.toIntOrNull() ?: 0
             val cookie = accounts.cookieOrNull(MusicSource.QQ)
             val uin = qqUin(cookie)
             val cookieValues = cookieMap(cookie.orEmpty())
@@ -299,7 +264,7 @@ class ExperimentalMusicProviders @Inject constructor(
                         put("guid", guid)
                         // filename 使用 file.media_mid，官方 vkey 的 songmid 仍必须是歌曲 MID。
                         put("songmid", buildJsonArray { filenames.forEach { add(kotlinx.serialization.json.JsonPrimitive(songMid)) } })
-                        put("songtype", buildJsonArray { filenames.forEach { add(kotlinx.serialization.json.JsonPrimitive(0)) } })
+                        put("songtype", buildJsonArray { filenames.forEach { add(kotlinx.serialization.json.JsonPrimitive(songType)) } })
                         put("filename", buildJsonArray { filenames.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
                         put("uin", uin)
                         put("loginflag", 1)
@@ -308,11 +273,16 @@ class ExperimentalMusicProviders @Inject constructor(
                 })
             }
             runCatching {
-                val data = postJson(QQ_API, payload, cookie, coroutineContext[Job]).obj("req_0")?.obj("data")
+                val response = postJson(QQ_API, payload, cookie, coroutineContext[Job])
+                val result = response.obj("req_0")
+                val data = result?.obj("data")
                 val responseInfos = data?.array("midurlinfo")
-                val responseKeepsCandidatePositions = responseInfos?.size == candidates.size
+                if (response.long("code") != 0L || result?.long("code") != 0L || responseInfos == null) {
+                    return@runCatching RemoteMusicRepository.PlaybackResolution(null, "QQ 音乐播放地址获取失败，请稍后重试")
+                }
+                val responseKeepsCandidatePositions = responseInfos.size == candidates.size
                 val playable = responseInfos
-                    ?.mapIndexedNotNull { index, raw ->
+                    .mapIndexedNotNull { index, raw ->
                         val item = raw as? JsonObject ?: return@mapIndexedNotNull null
                         val purl = item.string("purl").orEmpty().takeIf(String::isNotBlank)
                             ?: return@mapIndexedNotNull null
@@ -328,16 +298,16 @@ class ExperimentalMusicProviders @Inject constructor(
                         }) ?: return@mapIndexedNotNull null
                         candidate to purl
                     }
-                    ?.firstOrNull()
-                val sip = data?.array("sip")?.firstOrNull()?.jsonPrimitive?.contentOrNull.orEmpty()
+                    .firstOrNull()
+                val sip = data.array("sip")?.firstOrNull()?.jsonPrimitive?.contentOrNull.orEmpty()
                 Log.i(
                     "SongguoMusicPlayback",
-                    "QQ vkey response cookie=${cookie != null} uin=${uin != "0"} key=${musicKey.isNotBlank()} entries=${responseInfos?.size ?: 0} actual=${playable?.first?.quality}",
+                    "QQ vkey response cookie=${cookie != null} uin=${uin != "0"} key=${musicKey.isNotBlank()} entries=${responseInfos.size} actual=${playable?.first?.quality}",
                 )
                 if (playable == null) {
                     RemoteMusicRepository.PlaybackResolution(
                         null,
-                        if (cookie == null) "请先登录 QQ 音乐后播放" else "当前 QQ 音乐账号没有这首歌的播放权益",
+                        if (cookie == null) "请先登录 QQ 音乐后播放" else "QQ 音乐暂未向当前账号提供这首歌的播放地址",
                     )
                 } else {
                     val base = sip.takeIf(String::isNotBlank) ?: "https://ws.stream.qqmusic.qq.com/"
@@ -345,7 +315,7 @@ class ExperimentalMusicProviders @Inject constructor(
                         it.startsWith("http://") || it.startsWith("https://")
                     } ?: (base + playable.second)
                     RemoteMusicRepository.PlaybackResolution(
-                        song.copy(remoteStreamUrl = https(streamUrl)).withPlaybackQuality(
+                        track.copy(remoteStreamUrl = https(streamUrl)).withPlaybackQuality(
                             requested = requestedQuality,
                             resolved = playable.first.quality,
                         ),
@@ -354,7 +324,7 @@ class ExperimentalMusicProviders @Inject constructor(
             }.getOrElse {
                 if (it is CancellationException) throw it
                 coroutineContext.ensureActive()
-                Log.w("SongguoMusicPlayback", "QQ vkey request failed: ${it.javaClass.simpleName}: ${it.message}")
+                Log.w("SongguoMusicPlayback", "QQ vkey request failed: ${it.javaClass.simpleName}")
                 RemoteMusicRepository.PlaybackResolution(null, "QQ 音乐播放地址获取失败，请稍后重试")
             }
         }
@@ -543,7 +513,7 @@ class ExperimentalMusicProviders @Inject constructor(
                         getJson(
                             "https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=${encode(candidate.hash)}",
                             referer = "https://www.kugou.com/",
-                            cookie = cookie,
+                            cookie = cookie?.let(::kugouRequestCookie),
                             cancellationJob = coroutineContext[Job],
                         )
                     }.onFailure { error ->
@@ -978,35 +948,6 @@ class ExperimentalMusicProviders @Inject constructor(
                 "urlPresent=${url != null} urlHost=$host authPresent=true " +
                 "result=${if (url == null) "unavailable" else "available"}",
         )
-    }
-
-    private fun cookieMap(cookie: String) = cookie.split(';').mapNotNull {
-        val index = it.indexOf('=')
-        if (index <= 0) null else it.substring(0, index).trim() to it.substring(index + 1).trim()
-    }.toMap()
-
-    private fun kugouRequestCookie(cookie: String): String {
-        val values = cookieMap(cookie).toMutableMap()
-        values.remove(KugouClientEdition.CookieKey)
-        val userId = values["userid"] ?: values["UserId"] ?: values["KugooID"]
-        val token = values["token"] ?: values["Token"] ?: values["t"]
-        val mid = values["kg_mid"] ?: values["KUGOU_API_MID"] ?: values["mid"]
-        val dfid = values["kg_dfid"] ?: values["dfid"] ?: "-"
-        userId?.let {
-            values.putIfAbsent("userid", it)
-            values.putIfAbsent("KugooID", it)
-        }
-        token?.let {
-            values.putIfAbsent("token", it)
-            values.putIfAbsent("t", it)
-        }
-        mid?.let {
-            values.putIfAbsent("kg_mid", it)
-            values.putIfAbsent("mid", it)
-        }
-        values.putIfAbsent("kg_dfid", dfid)
-        values.putIfAbsent("dfid", dfid)
-        return values.entries.joinToString("; ") { "${it.key}=${it.value}" }
     }
 
     private fun qqUin(cookie: String?): String {

@@ -953,7 +953,7 @@ class PlatformAccountRepository @Inject constructor(
         if (source !in setOf(MusicSource.QQ, MusicSource.KUGOU, MusicSource.QISHUI)) return null
         val cookie = decryptCookie(context.platformAccountStore.data.first(), source).takeIf(String::isNotBlank)
             ?: return null
-        return if (source == MusicSource.KUGOU) kugouRequestCookie(cookie) else cookie
+        return if (source == MusicSource.KUGOU) kugouSessionCookie(cookie) else cookie
     }
 
     suspend fun logout(source: MusicSource): Unit = withMetadataCredentialChange(source) {
@@ -2516,7 +2516,7 @@ class PlatformAccountRepository @Inject constructor(
             playlist.id == QQ_FAVORITES_ID -> {
                 val root = getReadJson(qqProfileOrderUrl(uin, "1", 0, 499), cookie, "https://y.qq.com/")
                 root.obj("data")?.array("songlist").orEmpty().mapNotNull { raw ->
-                    (raw as? JsonObject)?.obj("data")?.let(::qqSong)
+                    (raw as? JsonObject)?.let { row -> qqSong(row.obj("data") ?: row) }
                 }
             }
             playlist.id.startsWith(QQ_DIR_PREFIX) -> {
@@ -2549,8 +2549,9 @@ class PlatformAccountRepository @Inject constructor(
     }
 
     private fun qqDirectorySong(item: JsonObject): Song? {
+        item.obj("data")?.let { return qqSong(it) }
         val type = item.number("type")
-        val packed = item.text("data").orEmpty()
+        val packed = (item["data"] as? JsonPrimitive)?.contentOrNull.orEmpty()
         if (packed.isNotBlank() && type % 10 in 2..4) {
             val values = packed.split('|')
             fun value(index: Int) = values.getOrNull(index).orEmpty().trim()
@@ -2562,7 +2563,7 @@ class PlatformAccountRepository @Inject constructor(
                 path = null, dateAddedSec = 0, track = 0, source = MusicSource.QQ, remoteId = mid,
                 remoteArtworkUrl = albumMid.takeIf(String::isNotBlank)?.let { qqArtwork(it) },
                 platformData = buildMap {
-                    put("songmid", mid)
+                    if (mid.toLongOrNull() != null) put("songid", mid) else put("songmid", mid)
                     if (validCatalogId(MusicSource.QQ, albumMid)) put("album_mid", albumMid)
                 },
                 catalogAlbum = albumMid.takeIf { validCatalogId(MusicSource.QQ, it) }?.let {
@@ -2574,41 +2575,11 @@ class PlatformAccountRepository @Inject constructor(
     }
 
     private fun qqSong(item: JsonObject): Song? {
-        val catalog = parseQqCatalogSong(item)
-        val songMid = item.firstText("songmid", "mid", "id") ?: return null
-        val mediaMid = preferredQqPlaybackMid(
-            item.obj("file")?.firstText("media_mid", "mediaMid")
-                ?: item.firstText("media_mid", "mediaMid"),
-            songMid,
-        ) ?: return null
-        val albumInfo = item.obj("album")
-        val albumMid = item.firstText("albummid", "diskid")
-            ?: albumInfo?.firstText("mid", "pmid")
-            ?: ""
-        val payPlay = item.obj("pay")?.firstLong("pay_play", "payplay")
-            ?: item.firstLong("pay_play", "payplay")
-        val singers = item.array("singer")?.mapNotNull { (it as? JsonObject)?.text("name") }.orEmpty()
-        val artist = singers.joinToString("/").ifBlank { item.firstText("singername", "singer").orEmpty() }
-        return Song(
-            id = item.firstLong("songid", "id") ?: stablePlatformId("QQ:$songMid"),
-            title = item.firstText("songname", "name").orEmpty(), artist = artist,
-            album = item.firstText("albumname", "diskname")
-                ?: albumInfo?.firstText("name", "title")
-                ?: "",
-            albumId = stablePlatformId("QQ_ALBUM:$albumMid"),
-            durationMs = (item.firstLong("interval", "playtime") ?: 0L) * 1_000L,
-            path = null, dateAddedSec = 0, track = 0, source = MusicSource.QQ, remoteId = songMid,
-            remoteArtworkUrl = albumMid.takeIf(String::isNotBlank)?.let(::qqArtwork),
-            catalogArtists = catalog?.catalogArtists.orEmpty(),
-            catalogAlbum = catalog?.catalogAlbum,
-            platformData = buildMap {
-                put("songmid", songMid)
-                put("media_mid", mediaMid)
-                item.text("songid")?.let { put("songid", it) }
-                payPlay?.let { put("pay_play", it.toString()) }
-                catalog?.platformData?.get("album_mid")?.let { put("album_mid", it) }
-                catalog?.platformData?.get("album_id")?.let { put("album_id", it) }
-            },
+        val song = parseQqCatalogSong(item) ?: return null
+        // Preserve the numeric keys used in locally saved QQ playlists and sessions.
+        return song.copy(
+            id = song.platformData["songid"]?.toLongOrNull() ?: stablePlatformId("QQ:${song.remoteId}"),
+            albumId = stablePlatformId("QQ_ALBUM:${song.platformData["album_mid"].orEmpty()}"),
         )
     }
 
@@ -3014,7 +2985,7 @@ class PlatformAccountRepository @Inject constructor(
                 rows.mapNotNull { (it as? JsonObject)?.let(::kugouSong) }
             } else if (specialId.startsWith("gcid_")) {
                 val request = Request.Builder().url("https://www.kugou.com/songlist/$specialId/").get()
-                    .header("Cookie", cookie).header("Referer", "https://www.kugou.com/").build()
+                    .header("Cookie", kugouRequestCookie(cookie)).header("Referer", "https://www.kugou.com/").build()
                 val html = client.newCall(request).readCancellable { response ->
                     check(response.isSuccessful) { "酷狗收藏歌单 HTTP ${response.code}" }
                     response.body?.string().orEmpty()
@@ -3031,7 +3002,7 @@ class PlatformAccountRepository @Inject constructor(
                     .appendQueryParameter("pagesize", "500").appendQueryParameter("version", "9108")
                     .appendQueryParameter("area_code", "1").build().toString()
                 executeKugouReadJson(Request.Builder().url(url).get()
-                    .header("Cookie", cookie).header("Referer", "https://www.kugou.com/")
+                    .header("Cookie", kugouRequestCookie(cookie)).header("Referer", "https://www.kugou.com/")
                     .header("x-router", "mobilecdn.kugou.com").build(), "酷狗收藏歌单加载失败")
                     .also { check(it.numberOf("status") == 1) { "酷狗收藏歌单暂时不可用，请重试" } }
                     .obj("data")?.array("info")
@@ -3124,7 +3095,7 @@ class PlatformAccountRepository @Inject constructor(
                 params.forEach { (key, value) -> builder.appendQueryParameter(key, value) }
             }.build().toString()
             executeJson(
-                Request.Builder().url(url).get().header("Cookie", cookie)
+                Request.Builder().url(url).get().header("Cookie", kugouRequestCookie(cookie))
                     .header("User-Agent", KUGOU_ANDROID_UA).header("dfid", auth.dfid)
                     .header("clienttime", now).header("mid", auth.mid).header("kg-rc", "1")
                     .header("kg-thash", "5d816a0").header("kg-rec", "1")
@@ -3135,7 +3106,7 @@ class PlatformAccountRepository @Inject constructor(
         }
         return executeJson(
             Request.Builder().url("https://vip.kugou.com/recharge/roleinfo").get()
-                .header("Cookie", cookie).header("Accept", "*/*")
+                .header("Cookie", kugouRequestCookie(cookie)).header("Accept", "*/*")
                 .header("Referer", "https://www.kugou.com/").header("User-Agent", KUGOU_PC_UA)
                 .build(),
         )
@@ -3659,40 +3630,6 @@ class PlatformAccountRepository @Inject constructor(
         return builder.build().toString()
     }
 
-    private data class KugouAuth(val userId: String, val token: String, val mid: String, val dfid: String,
-        val edition: KugouClientEdition)
-
-    private fun kugouAuth(cookie: String): KugouAuth {
-        val map = cookieMap(cookie)
-        val compoundRaw = map["KuGoo"] ?: map["kugou"] ?: map["Kugou"]
-        val compound = cookieMap(Uri.decode(compoundRaw.orEmpty()).replace("&", ";"))
-        val userId = (
-            map["userid"] ?: map["UserId"] ?: map["KugooID"] ?: map["kugouID"]
-                ?: compound["KugooID"] ?: compound["kugouID"] ?: compound["userid"] ?: compound["uid"] ?: ""
-            ).filter(Char::isDigit)
-        val token = map["token"] ?: map["Token"] ?: map["t"] ?: map["T"]
-            ?: compound["t"] ?: compound["token"] ?: ""
-        check(userId.isNotBlank() && token.isNotBlank()) { "酷狗登录缺少 userid/token" }
-        val mid = map["kg_mid"] ?: map["KG_MID"] ?: map["KUGOU_API_MID"] ?: map["mid"]
-            ?: md5("songguo-kugou:$userId")
-        val dfid = map["kg_dfid"] ?: map["KG_DFID"] ?: map["dfid"] ?: map["DFID"] ?: "-"
-        return KugouAuth(userId, token, mid, dfid, KugouClientEdition.fromStoredValue(map[KugouClientEdition.CookieKey]))
-    }
-
-    private fun kugouRequestCookie(cookie: String): String {
-        val auth = kugouAuth(cookie)
-        val merged = cookieMap(cookie).toMutableMap()
-        merged.putIfAbsent("userid", auth.userId)
-        merged.putIfAbsent("token", auth.token)
-        merged.putIfAbsent("kg_mid", auth.mid)
-        merged.putIfAbsent("kg_dfid", auth.dfid)
-        merged.putIfAbsent("KugooID", auth.userId)
-        merged.putIfAbsent("t", auth.token)
-        merged.putIfAbsent("mid", auth.mid)
-        merged.putIfAbsent("dfid", auth.dfid)
-        return merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
-    }
-
     // These entry points are used only by explicitly classified account reads. Mutation
     // transports below deliberately retain their existing execute/acknowledgement behavior.
     private suspend fun getReadJson(url: String, cookie: String, referer: String): JsonObject =
@@ -3869,10 +3806,10 @@ class PlatformAccountRepository @Inject constructor(
                 {
                     val nickname = listOf("nickname", "username", "nick", "user_name")
                         .firstNotNullOfOrNull { key -> map[key]?.takeIf(String::isNotBlank) }
-                        ?.let(Uri::decode).orEmpty()
+                        ?.let(::decodeKugouCookieValue).orEmpty()
                     val avatar = listOf("pic", "avatar", "avatarUrl", "headpic", "user_pic")
                         .firstNotNullOfOrNull { key -> map[key]?.takeIf(String::isNotBlank) }
-                        ?.let(Uri::decode)?.let(::normalizeArtwork).orEmpty()
+                        ?.let(::decodeKugouCookieValue)?.let(::normalizeArtwork).orEmpty()
                     val vipRaw = listOf("vip_type", "vipType", "viptype", "role")
                         .firstNotNullOfOrNull { key -> map[key]?.toIntOrNull() }
                     PlatformSession(
@@ -3928,10 +3865,6 @@ class PlatformAccountRepository @Inject constructor(
         }
         return merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
     }
-
-    private fun cookieMap(cookie: String): Map<String, String> = cookie.split(';').mapNotNull {
-        val i = it.indexOf('='); if (i <= 0) null else it.substring(0, i).trim() to it.substring(i + 1).trim()
-    }.toMap()
 
     private fun qqUin(cookie: String): String {
         val map = cookieMap(cookie)
